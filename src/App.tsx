@@ -3,11 +3,20 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import React, { useState, useEffect, useMemo, useCallback } from 'react';
-import { WorkshopDatabase, MonthData, Lesson, AdditionalLesson, CopiedDayTemplate } from './types/journal';
+import React, { useState, useEffect, useMemo, useCallback, useRef } from 'react';
+import { 
+  WorkshopDatabase, 
+  MonthData, 
+  Week, 
+  DaySchedule, 
+  Lesson, 
+  AdditionalLesson, 
+  CopiedDayTemplate, 
+  WorkspaceType 
+} from './types/journal';
 import { recalculateMonth, exportMonthToExcel } from './utils/calculations';
 import { exportMonthToPdf } from './utils/pdfExport';
-import { generateNewMonth } from './utils/monthGenerator';
+import { generateNewMonth, createEmptyPrivateMonths, sanitizePrivateMonths } from './utils/monthGenerator';
 import { Header } from './components/Header';
 import { MonthNavigation } from './components/MonthNavigation';
 import { WeekCard } from './components/WeekCard';
@@ -18,6 +27,7 @@ import { AddLessonModal } from './components/AddLessonModal';
 import { AddExtraLessonModal } from './components/AddExtraLessonModal';
 import { AddMonthModal } from './components/AddMonthModal';
 import { StudentStatsModal } from './components/StudentStatsModal';
+import { HistoryModal } from './components/HistoryModal';
 import { 
   RotateCcw, 
   Check, 
@@ -27,19 +37,118 @@ import {
   Trash2,
   Calendar,
   PlusCircle,
-  X
+  X,
+  User,
+  Building2,
+  DollarSign
 } from 'lucide-react';
+import initialDatabaseJson from './data/initialData.json';
+import { 
+  getJournalFromFirestore, 
+  saveJournalToFirestore, 
+  subscribeToJournal, 
+  testFirestoreConnection,
+  saveJournalSnapshot,
+  getJournalHistoryEntries,
+  getJournalSnapshotById
+} from './services/firebase';
+
+// SHA-256 helper for client-side password validation in offline / GitHub Pages mode
+async function sha256Hex(text: string): Promise<string> {
+  const enc = new TextEncoder().encode(text.trim());
+  const hash = await crypto.subtle.digest('SHA-256', enc);
+  return Array.from(new Uint8Array(hash))
+    .map((b) => b.toString(16).padStart(2, '0'))
+    .join('');
+}
+
+// Ensures both workspaces (Jagodno and Private) are initialized cleanly
+function ensureWorkspaces(db: WorkshopDatabase): WorkshopDatabase {
+  if (!db.privateMonths || !Array.isArray(db.privateMonths) || db.privateMonths.length === 0) {
+    return {
+      ...db,
+      activeWorkspace: db.activeWorkspace || 'jagodno',
+      privateMonths: createEmptyPrivateMonths(db.months || []),
+    };
+  }
+  return {
+    ...db,
+    privateMonths: sanitizePrivateMonths(db.privateMonths),
+  };
+}
+
+// Safely retrieve cached data or bundled default database
+function getStoredOrInitialDatabase(): WorkshopDatabase {
+  try {
+    const saved = localStorage.getItem('wm_journal_database');
+    if (saved) {
+      const parsed = JSON.parse(saved);
+      if (parsed && Array.isArray(parsed.months) && parsed.months.length > 0) {
+        return ensureWorkspaces(parsed);
+      }
+    }
+  } catch (err) {
+    console.warn('Failed to parse cached database from localStorage:', err);
+  }
+  const base = initialDatabaseJson as unknown as WorkshopDatabase;
+  return ensureWorkspaces(base);
+}
+
+function getLastModifiedMs(db?: WorkshopDatabase | null): number {
+  const raw = db?.settings?.lastModified;
+  if (!raw) return 0;
+  const ms = new Date(raw).getTime();
+  return Number.isNaN(ms) ? 0 : ms;
+}
 
 export default function App() {
-  const [data, setData] = useState<WorkshopDatabase | null>(null);
-  const [activeMonthId, setActiveMonthId] = useState<string>('pazdziernik-2026');
+  const [data, setData] = useState<WorkshopDatabase>(getStoredOrInitialDatabase);
+  
+  // Active Workspace tab ('jagodno' = Praca Główna Jagodno, 'private' = Praca Prywatna)
+  const [activeWorkspace, setActiveWorkspace] = useState<WorkspaceType>(() => {
+    const saved = localStorage.getItem('wm_active_workspace') as WorkspaceType | null;
+    if (saved === 'private' || saved === 'jagodno') return saved;
+    const init = getStoredOrInitialDatabase();
+    return init.activeWorkspace || 'jagodno';
+  });
+
+  const handleSelectWorkspace = (ws: WorkspaceType) => {
+    setActiveWorkspace(ws);
+    try {
+      localStorage.setItem('wm_active_workspace', ws);
+    } catch {
+      // ignore
+    }
+  };
+
+  // Track active month separately for each workspace so switching tabs remembers your position
+  const [activeMonthIdJagodno, setActiveMonthIdJagodno] = useState<string>(() => {
+    const init = getStoredOrInitialDatabase();
+    return init.months?.[0]?.id || 'pazdziernik-2026';
+  });
+
+  const [activeMonthIdPrivate, setActiveMonthIdPrivate] = useState<string>(() => {
+    const init = getStoredOrInitialDatabase();
+    return init.privateMonths?.[0]?.id || 'pazdziernik-2026';
+  });
+
+  const activeMonthId = activeWorkspace === 'private' ? activeMonthIdPrivate : activeMonthIdJagodno;
+
+  const setActiveMonthId = (id: string) => {
+    if (activeWorkspace === 'private') {
+      setActiveMonthIdPrivate(id);
+    } else {
+      setActiveMonthIdJagodno(id);
+    }
+  };
   const [isAuthenticated, setIsAuthenticated] = useState<boolean>(false);
   const [token, setToken] = useState<string | null>(null);
-  const [isLoading, setIsLoading] = useState<boolean>(true);
+  const [isLoading, setIsLoading] = useState<boolean>(false);
   const [isSaving, setIsSaving] = useState<boolean>(false);
   const [lastSaved, setLastSaved] = useState<string | null>(null);
   const [searchQuery, setSearchQuery] = useState<string>('');
   const [isRealtimeConnected, setIsRealtimeConnected] = useState<boolean>(false);
+  const [isBackendOnline, setIsBackendOnline] = useState<boolean>(false);
   const [theme, setTheme] = useState<'light' | 'dark'>(() => {
     const saved = localStorage.getItem('wm_theme');
     return saved === 'dark' ? 'dark' : 'light';
@@ -88,102 +197,161 @@ export default function App() {
   const [isStatsOpen, setIsStatsOpen] = useState(false);
   const [isAddExtraOpen, setIsAddExtraOpen] = useState(false);
   const [isAddMonthOpen, setIsAddMonthOpen] = useState(false);
+  const [isHistoryOpen, setIsHistoryOpen] = useState(false);
   const [monthToDelete, setMonthToDelete] = useState<{ id: string; name: string } | null>(null);
   const [isDeletingMonth, setIsDeletingMonth] = useState(false);
   const [isResetConfirmOpen, setIsResetConfirmOpen] = useState(false);
   const [addLessonTarget, setAddLessonTarget] = useState<{
     weekId: string;
-    dayKey: 'monday' | 'friday' | 'singleDay';
+    dayKey: string;
     dayDate: string;
     dayOfWeek: string;
   } | null>(null);
 
-  // 1. Initial Load
+  // Refs to prevent startup race conditions & manage automatic history checkpoints
+  const hasLoadedFromCloudRef = useRef<boolean>(false);
+  const isFirestoreConnectedRef = useRef<boolean>(false);
+  const hasSavedSessionBaselineRef = useRef<boolean>(false);
+  const autoSnapshotTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const latestDataRef = useRef<WorkshopDatabase>(data);
+  useEffect(() => {
+    latestDataRef.current = data;
+  }, [data]);
+
+  // 1. Fetch journal from backend if available, NEVER overwriting newer local or Firestore cloud data
   const fetchJournal = useCallback(async () => {
     try {
       const res = await fetch('/api/journal');
-      if (res.ok) {
+      const contentType = res.headers.get('content-type') || '';
+      if (res.ok && contentType.includes('application/json')) {
         const json: WorkshopDatabase = await res.json();
-        setData(json);
-        if (json.months?.length > 0 && !activeMonthId) {
-          setActiveMonthId(json.months[0].id);
+        if (json && Array.isArray(json.months)) {
+          setIsBackendOnline(true);
+          // Critical safeguard: never clobber data already loaded from Cloud Firestore or newer local data
+          if (hasLoadedFromCloudRef.current || isFirestoreConnectedRef.current) {
+            return;
+          }
+          const currentMs = getLastModifiedMs(latestDataRef.current);
+          const backendMs = getLastModifiedMs(json);
+          if (backendMs <= currentMs && currentMs > 0) {
+            return;
+          }
+          const normalized = ensureWorkspaces(json);
+          setData(normalized);
+          try {
+            localStorage.setItem('wm_journal_database', JSON.stringify(normalized));
+          } catch {
+            // ignore
+          }
+          return;
         }
       }
-    } catch (err) {
-      console.error('Error fetching journal:', err);
+      setIsBackendOnline(false);
+    } catch {
+      setIsBackendOnline(false);
     } finally {
       setIsLoading(false);
     }
-  }, [activeMonthId]);
+  }, []);
 
   // Check auth token on mount
   useEffect(() => {
     const savedToken = localStorage.getItem('wm_auth_token');
     if (savedToken) {
-      fetch('/api/auth/status', {
-        headers: { Authorization: `Bearer ${savedToken}` }
-      })
-        .then((res) => res.json())
-        .then((json) => {
-          if (json.isAuthenticated) {
+      if (savedToken.startsWith('local-auth-')) {
+        setIsAuthenticated(true);
+        setToken(savedToken);
+      } else {
+        fetch('/api/auth/status', {
+          headers: { Authorization: `Bearer ${savedToken}` }
+        })
+          .then((res) => {
+            const ct = res.headers.get('content-type') || '';
+            if (res.ok && ct.includes('application/json')) {
+              return res.json();
+            }
+            throw new Error('Static host');
+          })
+          .then((json) => {
+            if (json.isAuthenticated) {
+              setIsAuthenticated(true);
+              setToken(savedToken);
+            } else {
+              localStorage.removeItem('wm_auth_token');
+            }
+          })
+          .catch(() => {
+            // Static host fallback: allow persistent session if token exists
             setIsAuthenticated(true);
             setToken(savedToken);
-          } else {
-            localStorage.removeItem('wm_auth_token');
-          }
-        })
-        .catch(() => {
-          localStorage.removeItem('wm_auth_token');
-        });
+          });
+      }
     }
 
     fetchJournal();
   }, [fetchJournal]);
 
-  // 2. Real-time sync via Server-Sent Events (SSE)
+  // 2. Real-time sync via Server-Sent Events (SSE) only when backend is active and Firestore isn't primary
   useEffect(() => {
-    const eventSource = new EventSource('/api/journal/events');
+    if (!isBackendOnline || isRealtimeConnected) return;
 
-    eventSource.onopen = () => {
-      setIsRealtimeConnected(true);
-    };
+    let eventSource: EventSource | null = null;
+    try {
+      eventSource = new EventSource('/api/journal/events');
 
-    eventSource.onmessage = (event) => {
-      try {
-        const payload = JSON.parse(event.data);
-        if (payload.type === 'journal_updated' || payload.type === 'journal_reset') {
-          fetchJournal();
-        } else if (payload.type === 'month_updated') {
-          fetchJournal();
+      eventSource.onopen = () => {
+        setIsRealtimeConnected(true);
+      };
+
+      eventSource.onmessage = (event) => {
+        try {
+          const payload = JSON.parse(event.data);
+          if (payload.type === 'journal_updated' || payload.type === 'journal_reset') {
+            fetchJournal();
+          } else if (payload.type === 'month_updated') {
+            fetchJournal();
+          }
+        } catch (err) {
+          console.error('SSE parsing error:', err);
         }
-      } catch (err) {
-        console.error('SSE parsing error:', err);
-      }
-    };
+      };
 
-    eventSource.onerror = () => {
+      eventSource.onerror = () => {
+        setIsRealtimeConnected(false);
+      };
+    } catch {
       setIsRealtimeConnected(false);
-    };
+    }
 
     return () => {
-      eventSource.close();
+      if (eventSource) {
+        eventSource.close();
+      }
     };
-  }, [fetchJournal]);
+  }, [isBackendOnline, fetchJournal]);
+
+  // Active months for current workspace
+  const currentMonths = useMemo(() => {
+    if (activeWorkspace === 'private') {
+      return data.privateMonths || [];
+    }
+    return data.months || [];
+  }, [data, activeWorkspace]);
 
   // Active month object
   const activeMonth = useMemo(() => {
-    if (!data?.months?.length) return null;
-    return data.months.find((m) => m.id === activeMonthId) || data.months[0];
-  }, [data, activeMonthId]);
+    if (!currentMonths.length) return null;
+    return currentMonths.find((m) => m.id === activeMonthId) || currentMonths[0];
+  }, [currentMonths, activeMonthId]);
 
-  // List of all unique student names across the system
+  // List of all unique student names across the active workspace
   const allKnownStudents = useMemo(() => {
-    if (!data?.months) return [];
     const studentsSet = new Set<string>();
+    const monthsToScan = activeWorkspace === 'private' ? (data.privateMonths || []) : (data.months || []);
 
-    for (const m of data.months) {
+    for (const m of monthsToScan) {
       for (const w of m.weeks) {
-        const days = [w.monday, w.friday, w.singleDay];
+        const days = [w.monday, w.friday, w.singleDay, ...(w.days || [])];
         for (const d of days) {
           if (!d) continue;
           for (const l of d.lessons) {
@@ -200,59 +368,263 @@ export default function App() {
       }
     }
 
-    // Also include default template students
-    data.defaultTemplates?.monday?.forEach((s) => studentsSet.add(s.student));
-    data.defaultTemplates?.friday?.forEach((s) => studentsSet.add(s.student));
+    if (activeWorkspace === 'jagodno') {
+      data.defaultTemplates?.monday?.forEach((s) => studentsSet.add(s.student));
+      data.defaultTemplates?.friday?.forEach((s) => studentsSet.add(s.student));
+    }
 
     return Array.from(studentsSet).sort();
-  }, [data]);
+  }, [data, activeWorkspace]);
 
-  // Save changes to backend
-  const saveMonthToBackend = async (updatedMonth: MonthData) => {
+  // 3. Real-time multi-device sync via Firebase Firestore
+  useEffect(() => {
+    let unsubscribe: (() => void) | null = null;
+
+    testFirestoreConnection().then(async (online) => {
+      if (online) {
+        isFirestoreConnectedRef.current = true;
+        setIsRealtimeConnected(true);
+        // Load latest cloud data
+        try {
+          const cloudDb = await getJournalFromFirestore();
+          if (cloudDb && Array.isArray(cloudDb.months) && cloudDb.months.length > 0) {
+            hasLoadedFromCloudRef.current = true;
+            const normalized = ensureWorkspaces(cloudDb);
+            setData(normalized);
+            try {
+              localStorage.setItem('wm_journal_database', JSON.stringify(normalized));
+            } catch {
+              // ignore
+            }
+          } else if (cloudDb === null) {
+            // First time cloud setup: seed initial database to Firestore only if doc genuinely does not exist
+            const initial = getStoredOrInitialDatabase();
+            await saveJournalToFirestore(initial);
+            hasLoadedFromCloudRef.current = true;
+          }
+        } catch (err) {
+          console.warn('Initial cloud fetch error (existing cloud data preserved):', err);
+        }
+
+        // Subscribe to real-time changes from any device
+        try {
+          unsubscribe = subscribeToJournal((remoteDb) => {
+            if (remoteDb && Array.isArray(remoteDb.months) && remoteDb.months.length > 0) {
+              hasLoadedFromCloudRef.current = true;
+              const normalized = ensureWorkspaces(remoteDb);
+              setData(normalized);
+              try {
+                localStorage.setItem('wm_journal_database', JSON.stringify(normalized));
+              } catch {
+                // ignore
+              }
+              setIsRealtimeConnected(true);
+            }
+          });
+        } catch (err) {
+          console.warn('Failed to subscribe to cloud journal:', err);
+        }
+      }
+    }).catch((err) => {
+      console.warn('Firestore connection failed:', err);
+    });
+
+    return () => {
+      if (unsubscribe) {
+        unsubscribe();
+      }
+      if (autoSnapshotTimerRef.current) {
+        clearTimeout(autoSnapshotTimerRef.current);
+      }
+    };
+  }, []);
+
+  // Helper to persist database to local state, localStorage, and Cloud Firestore
+  const persistDatabase = useCallback((newData: WorkshopDatabase) => {
+    const stamped: WorkshopDatabase = {
+      ...newData,
+      settings: {
+        ...newData.settings,
+        lastModified: new Date().toISOString()
+      }
+    };
+    const normalized = ensureWorkspaces(stamped);
+    latestDataRef.current = normalized;
+    setData(normalized);
+    try {
+      localStorage.setItem('wm_journal_database', JSON.stringify(normalized));
+    } catch (err) {
+      console.warn('LocalStorage save failed:', err);
+    }
+    // Sync to Cloud Firestore for multi-device synchronization
+    saveJournalToFirestore(normalized).catch((err) => {
+      console.warn('Firestore cloud sync error:', err);
+    });
+  }, []);
+
+  // Record automatic pre-edit baseline & debounced post-edit snapshots
+  const scheduleAutoSnapshot = useCallback(
+    (prevSnapshot: WorkshopDatabase, actionLabel: string, workspace: WorkspaceType) => {
+      if (!hasSavedSessionBaselineRef.current) {
+        hasSavedSessionBaselineRef.current = true;
+        saveJournalSnapshot(prevSnapshot, 'Stan przed rozpoczęciem edycji', workspace).catch(() => {});
+      }
+      if (autoSnapshotTimerRef.current) {
+        clearTimeout(autoSnapshotTimerRef.current);
+      }
+      autoSnapshotTimerRef.current = setTimeout(() => {
+        saveJournalSnapshot(latestDataRef.current, actionLabel, workspace).catch(() => {});
+      }, 8000);
+    },
+    []
+  );
+
+  const syncFullDatabaseToBackend = useCallback(
+    async (dbToSync: WorkshopDatabase) => {
+      if (!isBackendOnline || !token) return;
+      try {
+        await fetch('/api/journal/update', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${token}`
+          },
+          body: JSON.stringify(dbToSync)
+        });
+      } catch (err) {
+        console.warn('Backend full sync warning:', err);
+      }
+    },
+    [isBackendOnline, token]
+  );
+
+  // Save changes to backend or localStorage
+  const saveMonthToBackend = async (
+    updatedMonth: MonthData,
+    updatedDb?: WorkshopDatabase,
+    workspace: WorkspaceType = activeWorkspace
+  ) => {
     if (!token || !isAuthenticated) return;
     setIsSaving(true);
-    try {
-      const res = await fetch(`/api/journal/month/${updatedMonth.id}`, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${token}`
-        },
-        body: JSON.stringify(updatedMonth)
-      });
-      if (res.ok) {
-        setLastSaved(new Date().toLocaleTimeString('pl-PL'));
-      }
-    } catch (err) {
-      console.error('Save error:', err);
-    } finally {
-      setIsSaving(false);
+    setLastSaved(new Date().toLocaleTimeString('pl-PL'));
+
+    if (updatedDb) {
+      persistDatabase(updatedDb);
     }
+
+    if (isBackendOnline) {
+      try {
+        const res = await fetch(`/api/journal/month/${updatedMonth.id}?workspace=${workspace}`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${token}`
+          },
+          body: JSON.stringify(updatedMonth)
+        });
+        if (res.ok) {
+          setLastSaved(new Date().toLocaleTimeString('pl-PL'));
+        }
+      } catch (err) {
+        console.warn('Backend save error:', err);
+      }
+    }
+    setIsSaving(false);
   };
 
   // Update a single month locally and trigger save
   const updateActiveMonth = (updater: (prev: MonthData) => MonthData) => {
     if (!data || !activeMonth) return;
 
+    const prevDb = data;
     const modified = updater(activeMonth);
     const recalculated = recalculateMonth(modified);
 
-    const updatedMonths = data.months.map((m) =>
-      m.id === recalculated.id ? recalculated : m
+    if (activeWorkspace === 'private') {
+      const currentList = data.privateMonths || [];
+      const updatedMonths = currentList.map((m) =>
+        m.id === recalculated.id ? recalculated : m
+      );
+      const updatedDb: WorkshopDatabase = {
+        ...data,
+        privateMonths: updatedMonths,
+      };
+      persistDatabase(updatedDb);
+      saveMonthToBackend(recalculated, undefined, 'private');
+      scheduleAutoSnapshot(prevDb, `Automatyczny zapis: ${recalculated.name}`, 'private');
+    } else {
+      const updatedMonths = data.months.map((m) =>
+        m.id === recalculated.id ? recalculated : m
+      );
+      const updatedDb: WorkshopDatabase = {
+        ...data,
+        months: updatedMonths,
+      };
+      persistDatabase(updatedDb);
+      saveMonthToBackend(recalculated, undefined, 'jagodno');
+      scheduleAutoSnapshot(prevDb, `Automatyczny zapis: ${recalculated.name}`, 'jagodno');
+    }
+  };
+
+  // Day schedule helper functions
+  const updateDayInWeek = (
+    week: Week,
+    dayIdentifier: string,
+    updater: (d: DaySchedule) => DaySchedule
+  ): Week => {
+    if (dayIdentifier === 'monday' && week.monday) {
+      return { ...week, monday: updater(week.monday) };
+    }
+    if (dayIdentifier === 'friday' && week.friday) {
+      return { ...week, friday: updater(week.friday) };
+    }
+    if (dayIdentifier === 'singleDay' && week.singleDay) {
+      return { ...week, singleDay: updater(week.singleDay) };
+    }
+
+    if (week.days && week.days.length > 0) {
+      let found = false;
+      const newDays = week.days.map((d) => {
+        if (d.id === dayIdentifier || d.dayOfWeek === dayIdentifier) {
+          found = true;
+          return updater(d);
+        }
+        return d;
+      });
+      if (found) {
+        return { ...week, days: newDays };
+      }
+    }
+
+    if (week.monday && week.monday.id === dayIdentifier) {
+      return { ...week, monday: updater(week.monday) };
+    }
+    if (week.friday && week.friday.id === dayIdentifier) {
+      return { ...week, friday: updater(week.friday) };
+    }
+    if (week.singleDay && week.singleDay.id === dayIdentifier) {
+      return { ...week, singleDay: updater(week.singleDay) };
+    }
+
+    return week;
+  };
+
+  const findDayInWeek = (week: Week, dayIdentifier: string): DaySchedule | null => {
+    if (dayIdentifier === 'monday') return week.monday;
+    if (dayIdentifier === 'friday') return week.friday;
+    if (dayIdentifier === 'singleDay') return week.singleDay;
+    if (week.monday && week.monday.id === dayIdentifier) return week.monday;
+    if (week.friday && week.friday.id === dayIdentifier) return week.friday;
+    if (week.singleDay && week.singleDay.id === dayIdentifier) return week.singleDay;
+    return (
+      week.days?.find((d) => d.id === dayIdentifier || d.dayOfWeek === dayIdentifier) || null
     );
-
-    setData({
-      ...data,
-      months: updatedMonths
-    });
-
-    saveMonthToBackend(recalculated);
   };
 
   // Lesson actions
   const handleUpdateLesson = (
     weekId: string,
-    dayKey: 'monday' | 'friday' | 'singleDay',
+    dayIdentifier: string,
     lessonId: string,
     updates: Partial<Lesson>
   ) => {
@@ -264,32 +636,27 @@ export default function App() {
     updateActiveMonth((month) => {
       const updatedWeeks = month.weeks.map((w) => {
         if (w.id !== weekId) return w;
-        const targetDay = w[dayKey];
-        if (!targetDay) return w;
-
-        const updatedLessons = targetDay.lessons.map((l) =>
-          l.id === lessonId ? { ...l, ...updates } : l
-        );
-
-        return {
-          ...w,
-          [dayKey]: {
+        return updateDayInWeek(w, dayIdentifier, (targetDay) => {
+          const updatedLessons = targetDay.lessons.map((l) =>
+            l.id === lessonId ? { ...l, ...updates } : l
+          );
+          return {
             ...targetDay,
-            lessons: updatedLessons
-          }
-        };
+            lessons: updatedLessons,
+          };
+        });
       });
 
       return {
         ...month,
-        weeks: updatedWeeks
+        weeks: updatedWeeks,
       };
     });
   };
 
   const handleDeleteLesson = (
     weekId: string,
-    dayKey: 'monday' | 'friday' | 'singleDay',
+    dayIdentifier: string,
     lessonId: string
   ) => {
     if (!isAuthenticated) return;
@@ -297,23 +664,18 @@ export default function App() {
     updateActiveMonth((month) => {
       const updatedWeeks = month.weeks.map((w) => {
         if (w.id !== weekId) return w;
-        const targetDay = w[dayKey];
-        if (!targetDay) return w;
-
-        const updatedLessons = targetDay.lessons.filter((l) => l.id !== lessonId);
-
-        return {
-          ...w,
-          [dayKey]: {
+        return updateDayInWeek(w, dayIdentifier, (targetDay) => {
+          const updatedLessons = targetDay.lessons.filter((l) => l.id !== lessonId);
+          return {
             ...targetDay,
-            lessons: updatedLessons
-          }
-        };
+            lessons: updatedLessons,
+          };
+        });
       });
 
       return {
         ...month,
-        weeks: updatedWeeks
+        weeks: updatedWeeks,
       };
     });
   };
@@ -325,37 +687,126 @@ export default function App() {
     updateActiveMonth((month) => {
       const updatedWeeks = month.weeks.map((w) => {
         if (w.id !== weekId) return w;
-        const targetDay = w[dayKey];
-        if (!targetDay) return w;
-
-        const newLesson: Lesson = {
-          ...lessonData,
-          id: `les-${Date.now()}-${Math.random().toString(36).substring(2, 6)}`
-        };
-
-        return {
-          ...w,
-          [dayKey]: {
+        return updateDayInWeek(w, dayKey, (targetDay) => {
+          const newLesson: Lesson = {
+            ...lessonData,
+            id: `les-${Date.now()}-${Math.random().toString(36).substring(2, 6)}`,
+          };
+          return {
             ...targetDay,
-            lessons: [...targetDay.lessons, newLesson]
-          }
-        };
+            lessons: [...targetDay.lessons, newLesson],
+          };
+        });
       });
 
       return {
         ...month,
-        weeks: updatedWeeks
+        weeks: updatedWeeks,
       };
     });
 
     setAddLessonTarget(null);
   };
 
+  // Day addition and deletion for Private Workspace
+  const handleAddDayToWeek = (weekId: string, dayOfWeek: string, date: string) => {
+    if (!isAuthenticated) {
+      setIsLoginOpen(true);
+      return;
+    }
+
+    updateActiveMonth((month) => {
+      const updatedWeeks = month.weeks.map((w) => {
+        if (w.id !== weekId) return w;
+
+        const newDay: DaySchedule = {
+          id: `day-${Date.now()}-${Math.random().toString(36).substring(2, 6)}`,
+          title: `${dayOfWeek}, ${date}`,
+          date,
+          dayOfWeek,
+          lessons: [],
+          total: 0,
+        };
+
+        return {
+          ...w,
+          days: [...(w.days || []), newDay],
+        };
+      });
+
+      return {
+        ...month,
+        weeks: updatedWeeks,
+      };
+    });
+
+    showToast(`Dodano dzień «${dayOfWeek}, ${date}» do grafiku!`);
+  };
+
+  const handleDeleteDayFromWeek = (weekId: string, dayIdentifier: string) => {
+    if (!isAuthenticated) {
+      setIsLoginOpen(true);
+      return;
+    }
+
+    if (data && activeMonth) {
+      const targetWeek = activeMonth.weeks.find((w) => w.id === weekId);
+      const targetDay = targetWeek ? findDayInWeek(targetWeek, dayIdentifier) : null;
+      if (targetDay && targetDay.lessons.length > 0) {
+        saveJournalSnapshot(
+          data,
+          `Przed usunięciem dnia: ${targetDay.dayOfWeek} (${targetDay.date})`,
+          activeWorkspace
+        ).catch(() => {});
+      }
+    }
+
+    updateActiveMonth((month) => {
+      const updatedWeeks = month.weeks.map((w) => {
+        if (w.id !== weekId) return w;
+
+        let monday = w.monday;
+        let friday = w.friday;
+        let singleDay = w.singleDay;
+
+        if (dayIdentifier === 'monday' || (w.monday && w.monday.id === dayIdentifier)) {
+          monday = null;
+        }
+        if (dayIdentifier === 'friday' || (w.friday && w.friday.id === dayIdentifier)) {
+          friday = null;
+        }
+        if (dayIdentifier === 'singleDay' || (w.singleDay && w.singleDay.id === dayIdentifier)) {
+          singleDay = null;
+        }
+
+        const days = (w.days || []).filter(
+          (d) => d.id !== dayIdentifier && d.dayOfWeek !== dayIdentifier
+        );
+
+        return {
+          ...w,
+          monday,
+          friday,
+          singleDay,
+          days,
+        };
+      });
+
+      return {
+        ...month,
+        weeks: updatedWeeks,
+      };
+    });
+
+    showToast('Dzień został usunięty z grafiku.');
+  };
+
   // Day Template copy & paste actions
-  const handleCopyDayTemplate = (weekId: string, dayKey: 'monday' | 'friday' | 'singleDay') => {
+  const handleCopyDayTemplate = (weekId: string, dayIdentifier: string) => {
     if (!activeMonth) return;
     const week = activeMonth.weeks.find((w) => w.id === weekId);
-    const targetDay = week ? week[dayKey] : null;
+    if (!week) return;
+    const targetDay = findDayInWeek(week, dayIdentifier);
     if (!targetDay) return;
 
     const validLessons = targetDay.lessons
@@ -384,7 +835,7 @@ export default function App() {
 
   const handlePasteDayTemplate = (
     weekId: string,
-    dayKey: 'monday' | 'friday' | 'singleDay',
+    dayIdentifier: string,
     mode: 'replace' | 'append'
   ) => {
     if (!isAuthenticated) {
@@ -396,29 +847,26 @@ export default function App() {
     updateActiveMonth((month) => {
       const updatedWeeks = month.weeks.map((w) => {
         if (w.id !== weekId) return w;
-        const targetDay = w[dayKey];
-        if (!targetDay) return w;
+        return updateDayInWeek(w, dayIdentifier, (targetDay) => {
+          const newLessons: Lesson[] = copiedTemplate.lessons.map((tpl, i) => ({
+            id: `les-${Date.now()}-${i}-${Math.random().toString(36).substring(2, 6)}`,
+            date: targetDay.date,
+            student: tpl.student,
+            duration: tpl.duration,
+            price: tpl.price,
+            status: 'Był',
+            excused: '-',
+            sum: tpl.price,
+          }));
 
-        const newLessons: Lesson[] = copiedTemplate.lessons.map((tpl, i) => ({
-          id: `les-${Date.now()}-${i}-${Math.random().toString(36).substring(2, 6)}`,
-          date: targetDay.date,
-          student: tpl.student,
-          duration: tpl.duration,
-          price: tpl.price,
-          status: 'Był',
-          excused: '-',
-          sum: tpl.price,
-        }));
+          const finalLessons =
+            mode === 'replace' ? newLessons : [...targetDay.lessons, ...newLessons];
 
-        const finalLessons = mode === 'replace' ? newLessons : [...targetDay.lessons, ...newLessons];
-
-        return {
-          ...w,
-          [dayKey]: {
+          return {
             ...targetDay,
             lessons: finalLessons,
-          },
-        };
+          };
+        });
       });
 
       return {
@@ -466,29 +914,52 @@ export default function App() {
 
   // Auth operations
   const handleLogin = async (password: string): Promise<boolean> => {
+    const trimmed = password.trim();
+    if (!trimmed) return false;
+
+    if (isBackendOnline) {
+      try {
+        const res = await fetch('/api/auth/login', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ password: trimmed })
+        });
+        const contentType = res.headers.get('content-type') || '';
+        if (res.ok && contentType.includes('application/json')) {
+          const json = await res.json();
+          setIsAuthenticated(true);
+          setToken(json.token);
+          localStorage.setItem('wm_auth_token', json.token);
+          return true;
+        }
+      } catch (err) {
+        console.warn('Backend login attempt failed, checking local credentials:', err);
+      }
+    }
+
+    // Static / client-side check (e.g. GitHub Pages or offline)
     try {
-      const res = await fetch('/api/auth/login', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ password })
-      });
-      if (res.ok) {
-        const json = await res.json();
+      const inputHash = await sha256Hex(trimmed);
+      const customHash = localStorage.getItem('wm_password_hash');
+      const defaultHash = await sha256Hex('jagodno2026');
+      const expectedHash = customHash || defaultHash;
+
+      if (inputHash === expectedHash) {
+        const localToken = 'local-auth-' + Math.random().toString(36).substring(2) + '-' + Date.now().toString(36);
         setIsAuthenticated(true);
-        setToken(json.token);
-        localStorage.setItem('wm_auth_token', json.token);
+        setToken(localToken);
+        localStorage.setItem('wm_auth_token', localToken);
         return true;
       }
-      return false;
     } catch (err) {
-      console.error('Login error:', err);
-      return false;
+      console.error('Local auth check error:', err);
     }
+    return false;
   };
 
   const handleLogout = async () => {
     try {
-      if (token) {
+      if (token && isBackendOnline) {
         await fetch('/api/auth/logout', {
           method: 'POST',
           headers: { Authorization: `Bearer ${token}` }
@@ -505,33 +976,46 @@ export default function App() {
 
   const handleChangePassword = async (newPassword: string): Promise<boolean> => {
     if (!token) return false;
-    try {
-      const res = await fetch('/api/settings/password', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${token}`
-        },
-        body: JSON.stringify({ newPassword })
-      });
-      if (res.ok) {
-        const json = await res.json();
-        if (json.token) {
-          setToken(json.token);
-          localStorage.setItem('wm_auth_token', json.token);
+    const trimmed = newPassword.trim();
+    if (!trimmed) return false;
+
+    if (isBackendOnline) {
+      try {
+        const res = await fetch('/api/settings/password', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${token}`
+          },
+          body: JSON.stringify({ newPassword: trimmed })
+        });
+        if (res.ok) {
+          const json = await res.json();
+          if (json.token) {
+            setToken(json.token);
+            localStorage.setItem('wm_auth_token', json.token);
+          }
         }
-        if (data) {
-          setData({
-            ...data,
-            settings: {
-              ...data.settings,
-              defaultPasswordHint: 'custom'
-            }
-          });
-        }
-        return true;
+      } catch (err) {
+        console.warn('Backend password change failed:', err);
       }
-      return false;
+    }
+
+    // Always update local storage hash as well
+    try {
+      const newHash = await sha256Hex(trimmed);
+      localStorage.setItem('wm_password_hash', newHash);
+      if (data) {
+        const updatedDb: WorkshopDatabase = {
+          ...data,
+          settings: {
+            ...data.settings,
+            defaultPasswordHint: 'custom'
+          }
+        };
+        persistDatabase(updatedDb);
+      }
+      return true;
     } catch {
       return false;
     }
@@ -540,16 +1024,33 @@ export default function App() {
   const handleAddMonth = (monthName: string, year: number, prefill: boolean) => {
     if (!data) return;
 
-    const newMonth = generateNewMonth(monthName, year, data.defaultTemplates, prefill);
-    const updatedMonths = [...data.months, newMonth];
+    const prevDb = data;
+    const isPrivate = activeWorkspace === 'private';
+    const templates = isPrivate ? undefined : data.defaultTemplates;
+    const newMonth = generateNewMonth(monthName, year, templates, prefill && !isPrivate);
 
-    setData({
-      ...data,
-      months: updatedMonths,
-    });
-
-    setActiveMonthId(newMonth.id);
-    saveMonthToBackend(newMonth);
+    if (isPrivate) {
+      const currentList = data.privateMonths || [];
+      const updatedMonths = [...currentList, newMonth];
+      const updatedDb: WorkshopDatabase = {
+        ...data,
+        privateMonths: updatedMonths,
+      };
+      persistDatabase(updatedDb);
+      setActiveMonthIdPrivate(newMonth.id);
+      saveMonthToBackend(newMonth, undefined, 'private');
+      scheduleAutoSnapshot(prevDb, `Dodano miesiąc: ${newMonth.name}`, 'private');
+    } else {
+      const updatedMonths = [...data.months, newMonth];
+      const updatedDb: WorkshopDatabase = {
+        ...data,
+        months: updatedMonths,
+      };
+      persistDatabase(updatedDb);
+      setActiveMonthIdJagodno(newMonth.id);
+      saveMonthToBackend(newMonth, undefined, 'jagodno');
+      scheduleAutoSnapshot(prevDb, `Dodano miesiąc: ${newMonth.name}`, 'jagodno');
+    }
   };
 
   const handleDeleteMonthClick = (monthId: string, monthName: string) => {
@@ -566,43 +1067,45 @@ export default function App() {
     const monthId = monthToDelete.id;
     setIsDeletingMonth(true);
 
-    try {
-      const res = await fetch(`/api/journal/month/${monthId}`, {
-        method: 'DELETE',
-        headers: {
-          Authorization: `Bearer ${token}`
-        }
-      });
+    // Save safety snapshot before deleting a month
+    await saveJournalSnapshot(
+      data,
+      `Przed usunięciem miesiąca: ${monthToDelete.name}`,
+      activeWorkspace
+    ).catch(() => {});
 
-      if (res.ok) {
-        const prevMonths = data.months;
-        const filteredMonths = prevMonths.filter((m) => m.id !== monthId);
+    const isPrivate = activeWorkspace === 'private';
+    const prevMonths = isPrivate ? (data.privateMonths || []) : data.months;
+    const filteredMonths = prevMonths.filter((m) => m.id !== monthId);
 
-        // If the active month is deleted, switch active month to adjacent or first available
-        if (activeMonthId === monthId) {
-          const deletedIndex = prevMonths.findIndex((m) => m.id === monthId);
-          const newActive = filteredMonths[Math.max(0, deletedIndex - 1)] || filteredMonths[0];
-          setActiveMonthId(newActive ? newActive.id : '');
-        }
-
-        setData({
-          ...data,
-          months: filteredMonths,
-        });
-
-        setLastSaved(new Date().toLocaleTimeString('pl-PL'));
-        setMonthToDelete(null);
-      } else {
-        const errJson = await res.json().catch(() => ({}));
-        console.error('Delete error:', errJson.error);
-        fetchJournal();
-      }
-    } catch (err) {
-      console.error('Error deleting month:', err);
-      fetchJournal();
-    } finally {
-      setIsDeletingMonth(false);
+    // If the active month is deleted, switch active month to adjacent or first available
+    if (activeMonthId === monthId) {
+      const deletedIndex = prevMonths.findIndex((m) => m.id === monthId);
+      const newActive = filteredMonths[Math.max(0, deletedIndex - 1)] || filteredMonths[0];
+      setActiveMonthId(newActive ? newActive.id : '');
     }
+
+    const updatedDb: WorkshopDatabase = isPrivate
+      ? { ...data, privateMonths: filteredMonths }
+      : { ...data, months: filteredMonths };
+
+    persistDatabase(updatedDb);
+    setLastSaved(new Date().toLocaleTimeString('pl-PL'));
+    setMonthToDelete(null);
+
+    if (isBackendOnline) {
+      try {
+        await fetch(`/api/journal/month/${monthId}?workspace=${activeWorkspace}`, {
+          method: 'DELETE',
+          headers: {
+            Authorization: `Bearer ${token}`
+          }
+        });
+      } catch (err) {
+        console.error('Error deleting month on backend:', err);
+      }
+    }
+    setIsDeletingMonth(false);
   };
 
   const handleResetDataClick = () => {
@@ -614,22 +1117,189 @@ export default function App() {
   };
 
   const confirmResetData = async () => {
-    if (!token || !isAuthenticated) return;
+    if (!token || !isAuthenticated || !data) return;
     setIsResetConfirmOpen(false);
-    try {
-      setIsSaving(true);
-      const res = await fetch('/api/journal/reset', {
-        method: 'POST',
-        headers: { Authorization: `Bearer ${token}` }
-      });
-      if (res.ok) {
-        await fetchJournal();
-        setLastSaved(new Date().toLocaleTimeString('pl-PL'));
+    setIsSaving(true);
+
+    // Always save safety snapshot before resetting either workspace
+    await saveJournalSnapshot(
+      data,
+      activeWorkspace === 'private'
+        ? 'Przed wyczyszczeniem pracy prywatnej'
+        : 'Przed przywróceniem arkusza źródłowego Jagodno',
+      activeWorkspace
+    ).catch(() => {});
+
+    if (activeWorkspace === 'private') {
+      const freshPrivate = createEmptyPrivateMonths(data.months);
+      const updatedDb: WorkshopDatabase = {
+        ...data,
+        privateMonths: freshPrivate
+      };
+      persistDatabase(updatedDb);
+      await syncFullDatabaseToBackend(updatedDb);
+      setActiveMonthIdPrivate(freshPrivate[0]?.id || '');
+      showToast('Wyczyszczono dane pracy prywatnej (kopia została zapisana w Historii).');
+    } else {
+      const freshData = JSON.parse(JSON.stringify(initialDatabaseJson)) as WorkshopDatabase;
+      // CRITICAL FIX: Preserve Private Workspace data and user password settings when resetting Jagodno!
+      const preservedDb: WorkshopDatabase = {
+        ...freshData,
+        settings: {
+          ...freshData.settings,
+          defaultPasswordHint: data.settings?.defaultPasswordHint || freshData.settings?.defaultPasswordHint,
+          lastModified: new Date().toISOString()
+        },
+        privateMonths:
+          data.privateMonths && data.privateMonths.length > 0
+            ? data.privateMonths
+            : createEmptyPrivateMonths(freshData.months)
+      };
+      const merged = ensureWorkspaces(preservedDb);
+      persistDatabase(merged);
+      await syncFullDatabaseToBackend(merged);
+      if (merged.months?.length > 0) {
+        setActiveMonthIdJagodno(merged.months[0].id);
       }
+      showToast('Przywrócono domyślne dane Jagodna (dane prywatne zachowane, kopia w Historii).');
+    }
+    setLastSaved(new Date().toLocaleTimeString('pl-PL'));
+    setIsSaving(false);
+  };
+
+  const handleExportJson = () => {
+    try {
+      const dataStr = 'data:text/json;charset=utf-8,' + encodeURIComponent(JSON.stringify(data, null, 2));
+      const downloadAnchor = document.createElement('a');
+      downloadAnchor.setAttribute('href', dataStr);
+      downloadAnchor.setAttribute('download', `dziennik_muzyczny_baza_${new Date().toISOString().slice(0, 10)}.json`);
+      document.body.appendChild(downloadAnchor);
+      downloadAnchor.click();
+      downloadAnchor.remove();
+      showToast('Kopia zapasowa bazy danych JSON została pobrana!');
     } catch (err) {
-      console.error('Reset error:', err);
-    } finally {
-      setIsSaving(false);
+      console.error(err);
+      showToast('Błąd pobierania kopii zapasowej.');
+    }
+  };
+
+  const handleImportJson = (e: React.ChangeEvent<HTMLInputElement>) => {
+    if (!isAuthenticated) {
+      setIsLoginOpen(true);
+      return;
+    }
+    const file = e.target.files?.[0];
+    if (!file) return;
+
+    const reader = new FileReader();
+    reader.onload = async (event) => {
+      try {
+        const text = event.target?.result as string;
+        const parsed = JSON.parse(text);
+        if (parsed && Array.isArray(parsed.months) && parsed.months.length > 0) {
+          if (data) {
+            await saveJournalSnapshot(
+              data,
+              `Przed wgraniem pliku JSON (${file.name})`,
+              activeWorkspace
+            ).catch(() => {});
+          }
+          const normalized = ensureWorkspaces(parsed);
+          persistDatabase(normalized);
+          await syncFullDatabaseToBackend(normalized);
+          if (normalized.months[0]?.id) {
+            setActiveMonthIdJagodno(normalized.months[0].id);
+          }
+          if (normalized.privateMonths?.[0]?.id) {
+            setActiveMonthIdPrivate(normalized.privateMonths[0].id);
+          }
+          showToast('Baza danych została pomyślnie zaimportowana i zsynchronizowana!');
+        } else {
+          showToast('Nieprawidłowy format pliku JSON.');
+        }
+      } catch (err) {
+        console.error(err);
+        showToast('Błąd odczytu pliku JSON.');
+      }
+    };
+    reader.readAsText(file);
+    e.target.value = '';
+  };
+
+  // History modal handlers
+  const handleCreateManualSnapshot = async () => {
+    if (!data) return;
+    await saveJournalSnapshot(data, 'Ręczna kopia zapasowa', activeWorkspace);
+    showToast('Zapisano punkt przywracania w historii zmian!');
+  };
+
+  const handleRestoreSnapshot = async (snapshotId: string): Promise<boolean> => {
+    if (!isAuthenticated || !token || !data) {
+      setIsLoginOpen(true);
+      return false;
+    }
+    try {
+      const snap = await getJournalSnapshotById(snapshotId);
+      if (!snap || !snap.snapshot || !Array.isArray(snap.snapshot.months)) {
+        showToast('Nie udało się odczytać wybranej kopii zapasowej.');
+        return false;
+      }
+
+      // Save current state before overwriting with restored snapshot
+      await saveJournalSnapshot(
+        data,
+        `Przed przywróceniem wersji z ${new Date(snap.createdAt).toLocaleString('pl-PL')}`,
+        activeWorkspace
+      ).catch(() => {});
+
+      const restored = ensureWorkspaces(snap.snapshot);
+      persistDatabase(restored);
+      await syncFullDatabaseToBackend(restored);
+
+      if (restored.months.length > 0 && !restored.months.some((m) => m.id === activeMonthIdJagodno)) {
+        setActiveMonthIdJagodno(restored.months[0].id);
+      }
+      if (
+        restored.privateMonths &&
+        restored.privateMonths.length > 0 &&
+        !restored.privateMonths.some((m) => m.id === activeMonthIdPrivate)
+      ) {
+        setActiveMonthIdPrivate(restored.privateMonths[0].id);
+      }
+
+      setLastSaved(new Date().toLocaleTimeString('pl-PL'));
+      showToast('Przywrócono wybraną wersję dziennika!');
+      return true;
+    } catch (err) {
+      console.error('Restore snapshot error:', err);
+      showToast('Błąd podczas przywracania wersji.');
+      return false;
+    }
+  };
+
+  const handleDownloadSnapshot = async (snapshotId: string): Promise<void> => {
+    try {
+      const snap = await getJournalSnapshotById(snapshotId);
+      if (!snap || !snap.snapshot) {
+        showToast('Nie znaleziono danych wybranej kopii.');
+        return;
+      }
+      const dataStr =
+        'data:text/json;charset=utf-8,' +
+        encodeURIComponent(JSON.stringify(snap.snapshot, null, 2));
+      const downloadAnchor = document.createElement('a');
+      downloadAnchor.setAttribute('href', dataStr);
+      downloadAnchor.setAttribute(
+        'download',
+        `dziennik_historia_${snap.createdAt.slice(0, 19).replace(/[:T]/g, '-')}.json`
+      );
+      document.body.appendChild(downloadAnchor);
+      downloadAnchor.click();
+      downloadAnchor.remove();
+      showToast('Pobrano kopię historyczną JSON!');
+    } catch (err) {
+      console.error('Download snapshot error:', err);
+      showToast('Błąd pobierania kopii historycznej.');
     }
   };
 
@@ -653,10 +1323,14 @@ export default function App() {
           Nie udało się odnaleźć bazy danych dziennika lekcji.
         </p>
         <button
-          onClick={fetchJournal}
-          className="px-4 py-2 bg-indigo-600 hover:bg-indigo-500 text-white rounded-xl text-xs font-semibold"
+          onClick={() => {
+            const initial = initialDatabaseJson as unknown as WorkshopDatabase;
+            setData(initial);
+            localStorage.setItem('wm_journal_database', JSON.stringify(initial));
+          }}
+          className="px-4 py-2 bg-indigo-600 hover:bg-indigo-500 text-white rounded-xl text-xs font-semibold cursor-pointer shadow-md"
         >
-          Odśwież
+          Załaduj dane domyślne
         </button>
       </div>
     );
@@ -668,13 +1342,32 @@ export default function App() {
     <div className={`min-h-screen ${theme === 'light' ? 'light bg-[#f4f5f8] text-slate-900' : 'bg-slate-950 text-slate-100'} flex flex-col transition-colors duration-200`}>
       {/* Header with Search, Auth, and Export Tools */}
       <Header
+        workspace={activeWorkspace}
+        onSelectWorkspace={handleSelectWorkspace}
         isAuthenticated={isAuthenticated}
         onOpenLogin={() => setIsLoginOpen(true)}
         onLogout={handleLogout}
         onOpenChangePassword={() => setIsChangePasswordOpen(true)}
         onOpenStats={() => setIsStatsOpen(true)}
-        onExportExcel={() => activeMonth && exportMonthToExcel(activeMonth, data.schoolInfo.name)}
-        onExportPdf={() => activeMonth && exportMonthToPdf(activeMonth, data.schoolInfo.name)}
+        onOpenHistory={() => setIsHistoryOpen(true)}
+        onExportExcel={() =>
+          activeMonth &&
+          exportMonthToExcel(
+            activeMonth,
+            activeWorkspace === 'private' ? 'Lekcje Prywatne' : data.schoolInfo.name,
+            activeWorkspace
+          )
+        }
+        onExportPdf={() =>
+          activeMonth &&
+          exportMonthToPdf(
+            activeMonth,
+            activeWorkspace === 'private' ? 'Lekcje Prywatne' : data.schoolInfo.name,
+            activeWorkspace
+          )
+        }
+        onExportJson={handleExportJson}
+        onImportJson={handleImportJson}
         searchQuery={searchQuery}
         onSearchChange={setSearchQuery}
         isRealtimeConnected={isRealtimeConnected}
@@ -704,17 +1397,17 @@ export default function App() {
             <button
               onClick={handleResetDataClick}
               className="text-[11px] text-slate-400 hover:text-rose-400 underline flex items-center gap-1 cursor-pointer"
-              title="Przywróć dane z arkusza Excel"
+              title={activeWorkspace === 'private' ? 'Wyczyść dane pracy prywatnej' : 'Przywróć dane z arkusza Excel'}
             >
               <RotateCcw className="w-3 h-3" />
-              Przywróć arkusz źródłowy
+              {activeWorkspace === 'private' ? 'Wyczyść dane prywatne' : 'Przywróć arkusz źródłowy'}
             </button>
           </div>
         )}
 
         {/* Month Selector & Monthly KPIs */}
         <MonthNavigation
-          months={data.months}
+          months={currentMonths}
           selectedMonthId={activeMonth ? activeMonth.id : ''}
           onSelectMonth={setActiveMonthId}
           activeMonth={activeMonth}
@@ -727,6 +1420,7 @@ export default function App() {
           }}
           isAuthenticated={isAuthenticated}
           onDeleteMonth={handleDeleteMonthClick}
+          workspace={activeWorkspace}
         />
 
         {activeMonth ? (
@@ -752,42 +1446,78 @@ export default function App() {
                 <WeekCard
                   key={week.id}
                   week={week}
+                  monthName={activeMonth.name}
                   isAuthenticated={isAuthenticated}
-                  onUpdateLesson={(dayKey, lessonId, updates) =>
-                    handleUpdateLesson(week.id, dayKey, lessonId, updates)
+                  isPrivateWorkspace={activeWorkspace === 'private'}
+                  onAddDay={(weekId, dayOfWeek, date) =>
+                    handleAddDayToWeek(weekId, dayOfWeek, date)
                   }
-                  onDeleteLesson={(dayKey, lessonId) =>
-                    handleDeleteLesson(week.id, dayKey, lessonId)
+                  onDeleteDay={(weekId, dayIdentifier) =>
+                    handleDeleteDayFromWeek(weekId, dayIdentifier)
                   }
-                  onOpenAddLesson={(dayKey, dayDate, dayOfWeek) =>
-                    setAddLessonTarget({ weekId: week.id, dayKey, dayDate, dayOfWeek })
+                  onUpdateLesson={(dayIdentifier, lessonId, updates) =>
+                    handleUpdateLesson(week.id, dayIdentifier, lessonId, updates)
+                  }
+                  onDeleteLesson={(dayIdentifier, lessonId) =>
+                    handleDeleteLesson(week.id, dayIdentifier, lessonId)
+                  }
+                  onOpenAddLesson={(dayIdentifier, dayDate, dayOfWeek) =>
+                    setAddLessonTarget({ weekId: week.id, dayKey: dayIdentifier, dayDate, dayOfWeek })
                   }
                   searchFilter={searchQuery}
                   copiedTemplate={copiedTemplate}
-                  onCopyTemplate={(dayKey) => handleCopyDayTemplate(week.id, dayKey)}
-                  onPasteTemplate={(dayKey, mode) => handlePasteDayTemplate(week.id, dayKey, mode)}
+                  onCopyTemplate={(dayIdentifier) => handleCopyDayTemplate(week.id, dayIdentifier)}
+                  onPasteTemplate={(dayIdentifier, mode) =>
+                    handlePasteDayTemplate(week.id, dayIdentifier, mode)
+                  }
                 />
               ))}
             </div>
 
-            {/* DODATKOWO Section */}
-            <AdditionalLessonsSection
-              lessons={activeMonth.additional || []}
-              total={activeMonth.additionalTotal}
-              regularTotal={activeMonth.regularTotal}
-              grandTotal={activeMonth.grandTotal}
-              isAuthenticated={isAuthenticated}
-              onUpdateLesson={handleUpdateExtraLesson}
-              onDeleteLesson={handleDeleteExtraLesson}
-              onOpenAddLesson={() => {
-                if (!isAuthenticated) {
-                  setIsLoginOpen(true);
-                } else {
-                  setIsAddExtraOpen(true);
-                }
-              }}
-              searchFilter={searchQuery}
-            />
+            {/* Private Workspace: Prominent Month Summary Banner */}
+            {activeWorkspace === 'private' && (
+              <div className="bg-card-theme border rounded-3xl p-5 sm:p-6 shadow-sm transition-colors flex flex-col sm:flex-row items-center justify-between gap-4">
+                <div className="flex items-center gap-3.5">
+                  <div className="p-3.5 rounded-2xl bg-purple-500/15 text-purple-600 dark:text-purple-400 border border-purple-500/20">
+                    <DollarSign className="w-7 h-7" />
+                  </div>
+                  <div>
+                    <span className="text-xs font-bold uppercase tracking-wider text-muted">
+                      Rozliczenie miesiąca • Lekcje prywatne
+                    </span>
+                    <h3 className="text-base sm:text-lg font-bold text-main">
+                      SUMA ZA MIESIĄC (od pon do sob):
+                    </h3>
+                  </div>
+                </div>
+                <div className="flex items-center gap-2">
+                  <span className="text-2xl sm:text-3xl font-extrabold font-mono text-purple-700 dark:text-purple-400 bg-purple-50 dark:bg-purple-950/40 border border-purple-300 dark:border-purple-800 px-5 py-2.5 rounded-2xl shadow-xs">
+                    {activeMonth.regularTotal.toLocaleString('pl-PL')} zł
+                  </span>
+                </div>
+              </div>
+            )}
+
+            {/* DODATKOWO Section (Only in Jagodno school workspace) */}
+            {activeWorkspace === 'jagodno' && (
+              <AdditionalLessonsSection
+                lessons={activeMonth.additional || []}
+                total={activeMonth.additionalTotal}
+                regularTotal={activeMonth.regularTotal}
+                grandTotal={activeMonth.grandTotal}
+                isAuthenticated={isAuthenticated}
+                onUpdateLesson={handleUpdateExtraLesson}
+                onDeleteLesson={handleDeleteExtraLesson}
+                onOpenAddLesson={() => {
+                  if (!isAuthenticated) {
+                    setIsLoginOpen(true);
+                  } else {
+                    setIsAddExtraOpen(true);
+                  }
+                }}
+                searchFilter={searchQuery}
+              />
+            )}
           </>
         ) : (
           <div className="ios-glass rounded-3xl p-10 text-center max-w-lg mx-auto space-y-4 my-8">
@@ -822,16 +1552,20 @@ export default function App() {
       }`}>
         <div className="max-w-7xl mx-auto px-4 flex flex-col sm:flex-row items-center justify-between gap-3">
           <div className="flex items-center gap-2">
-            <div className="w-5 h-5 rounded-md bg-indigo-600 flex items-center justify-center text-white">
-              <Music className="w-3 h-3" />
+            <div className={`w-5 h-5 rounded-md flex items-center justify-center text-white ${
+              activeWorkspace === 'private' ? 'bg-purple-600' : 'bg-indigo-600'
+            }`}>
+              {activeWorkspace === 'private' ? <User className="w-3 h-3" /> : <Music className="w-3 h-3" />}
             </div>
             <span className={`font-semibold ${theme === 'light' ? 'text-slate-800' : 'text-slate-300'}`}>
-              Warsztat Muzyczny na Jagodnie
+              {activeWorkspace === 'private' ? 'Lekcje Prywatne' : 'Warsztat Muzyczny na Jagodnie'}
             </span>
-            <span>• Wrocław Jagodno</span>
+            <span>{activeWorkspace === 'private' ? '• Zajęcia Indywidualne' : '• Wrocław Jagodno'}</span>
           </div>
           <p className={`${theme === 'light' ? 'text-slate-500' : 'text-slate-400'} text-[11px]`}>
-            30 min = 40 zł | 45 min = 60 zł | 60 min = 70 zł
+            {activeWorkspace === 'private' 
+              ? 'Lekcje prywatne — indywidualny grafik i rozliczenia' 
+              : '30 min = 40 zł | 45 min = 60 zł | 60 min = 70 zł'}
           </p>
           <div className="flex items-center gap-3">
             {isAuthenticated ? (
@@ -868,6 +1602,20 @@ export default function App() {
         isOpen={isStatsOpen}
         onClose={() => setIsStatsOpen(false)}
         month={activeMonth}
+      />
+
+      <HistoryModal
+        isOpen={isHistoryOpen}
+        onClose={() => setIsHistoryOpen(false)}
+        isAuthenticated={isAuthenticated}
+        onRequireLogin={() => {
+          setIsHistoryOpen(false);
+          setIsLoginOpen(true);
+        }}
+        loadHistoryEntries={getJournalHistoryEntries}
+        onCreateManualSnapshot={handleCreateManualSnapshot}
+        onRestoreSnapshot={handleRestoreSnapshot}
+        onDownloadSnapshot={handleDownloadSnapshot}
       />
 
       {addLessonTarget && (
@@ -955,10 +1703,14 @@ export default function App() {
               </div>
               <div className="space-y-1">
                 <h3 className="text-base font-bold text-slate-900 dark:text-white">
-                  Przywrócić arkusz źródłowy?
+                  {activeWorkspace === 'private'
+                    ? 'Wyczyścić dane pracy prywatnej?'
+                    : 'Przywrócić arkusz źródłowy Jagodna?'}
                 </h3>
                 <p className="text-xs text-slate-500 dark:text-slate-400 leading-relaxed">
-                  Ta operacja przywróci pierwotną wersję danych z pliku Excel. Wszelkie bieżące edycje zostaną zastąpione.
+                  {activeWorkspace === 'private'
+                    ? 'Wszystkie lekcje z zakładki Praca Prywatna zostaną wyczyszczone (dane Jagodna pozostaną nietknięte). Przed wyczyszczeniem automatycznie zapiszemy kopię zapasową w Historii.'
+                    : 'Ta operacja przywróci pierwotną wersję danych z pliku Excel tylko dla modułu Jagodno (lekcje prywatne pozostaną zachowane). Bieżący stan zostanie najpierw zapisany w Historii zmian.'}
                 </p>
               </div>
             </div>

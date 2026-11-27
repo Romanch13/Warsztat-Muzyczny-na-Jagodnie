@@ -67,9 +67,9 @@ export const AdditionalLessonsSection: React.FC<AdditionalLessonsSectionProps> =
 
       {/* Table */}
       <div className="overflow-x-auto rounded-2xl border border-inherit bg-subcard-theme">
-        <table className="w-full text-left text-xs">
+        <table className="w-full text-left text-xs min-w-[620px]">
           <thead>
-            <tr className="border-b border-inherit text-[11px] font-bold text-muted bg-subcard-theme">
+            <tr className="border-b border-inherit text-[11px] font-bold text-muted bg-subcard-theme whitespace-nowrap">
               <th className="py-2.5 px-3 w-8 text-center">#</th>
               <th className="py-2.5 px-3 w-32">Dzień (pn–sb)</th>
               <th className="py-2.5 px-3 w-28">Data</th>

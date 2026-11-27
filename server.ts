@@ -201,6 +201,7 @@ app.post('/api/journal/update', requireAuth, (req: Request, res: Response) => {
 // 7. POST /api/journal/month/:id (Protected write for specific month)
 app.post('/api/journal/month/:id', requireAuth, (req: Request, res: Response) => {
   const { id } = req.params;
+  const isPrivate = req.query.workspace === 'private';
   const monthData = req.body;
   if (!monthData) {
     res.status(400).json({ error: 'Brak danych miesiąca.' });
@@ -213,11 +214,23 @@ app.post('/api/journal/month/:id', requireAuth, (req: Request, res: Response) =>
     return;
   }
 
-  const index = current.months.findIndex((m: { id: string }) => m.id === id);
-  if (index === -1) {
-    current.months.push(monthData);
+  if (isPrivate) {
+    if (!Array.isArray(current.privateMonths)) {
+      current.privateMonths = [];
+    }
+    const index = current.privateMonths.findIndex((m: { id: string }) => m.id === id);
+    if (index === -1) {
+      current.privateMonths.push(monthData);
+    } else {
+      current.privateMonths[index] = monthData;
+    }
   } else {
-    current.months[index] = monthData;
+    const index = current.months.findIndex((m: { id: string }) => m.id === id);
+    if (index === -1) {
+      current.months.push(monthData);
+    } else {
+      current.months[index] = monthData;
+    }
   }
 
   current.settings = {
@@ -226,7 +239,7 @@ app.post('/api/journal/month/:id', requireAuth, (req: Request, res: Response) =>
   };
 
   if (saveData(current)) {
-    broadcastUpdate('month_updated', { monthId: id });
+    broadcastUpdate('month_updated', { monthId: id, workspace: isPrivate ? 'private' : 'jagodno' });
     res.json({ success: true, message: `Miesiąc ${id} zaktualizowany.` });
   } else {
     res.status(500).json({ error: 'Błąd zapisu miesiąca.' });
@@ -236,19 +249,21 @@ app.post('/api/journal/month/:id', requireAuth, (req: Request, res: Response) =>
 // 7b. DELETE /api/journal/month/:id (Protected delete for specific month)
 app.delete('/api/journal/month/:id', requireAuth, (req: Request, res: Response) => {
   const { id } = req.params;
+  const isPrivate = req.query.workspace === 'private';
   const current = loadData();
   if (!current || !Array.isArray(current.months)) {
     res.status(500).json({ error: 'Błąd bazy danych.' });
     return;
   }
 
-  const index = current.months.findIndex((m: { id: string }) => m.id === id);
+  const targetArray = isPrivate ? (current.privateMonths || []) : current.months;
+  const index = targetArray.findIndex((m: { id: string }) => m.id === id);
   if (index === -1) {
     res.status(404).json({ error: 'Nie znaleziono wskazanego miesiąca.' });
     return;
   }
 
-  const removedMonth = current.months.splice(index, 1)[0];
+  const removedMonth = targetArray.splice(index, 1)[0];
   current.settings = {
     ...current.settings,
     lastModified: new Date().toISOString()
@@ -257,7 +272,8 @@ app.delete('/api/journal/month/:id', requireAuth, (req: Request, res: Response) 
   if (saveData(current)) {
     broadcastUpdate('journal_updated', {
       lastModified: current.settings.lastModified,
-      monthCount: current.months.length,
+      monthCount: targetArray.length,
+      workspace: isPrivate ? 'private' : 'jagodno',
       deletedMonthId: id
     });
     res.json({ 

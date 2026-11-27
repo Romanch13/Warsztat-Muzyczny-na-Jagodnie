@@ -11,6 +11,7 @@ export interface Lesson {
 }
 
 export interface DaySchedule {
+  id?: string;
   title: string;
   date: string;
   dayOfWeek: string;
@@ -24,6 +25,7 @@ export interface Week {
   monday: DaySchedule | null;
   friday: DaySchedule | null;
   singleDay: DaySchedule | null;
+  days?: DaySchedule[];
 }
 
 export interface AdditionalLesson {
@@ -67,7 +69,10 @@ export interface SchoolInfo {
   rules: string[];
 }
 
+export type WorkspaceType = 'jagodno' | 'private';
+
 export interface WorkshopDatabase {
+  activeWorkspace?: WorkspaceType;
   schoolInfo: SchoolInfo;
   defaultTemplates: {
     monday: TemplateStudent[];
@@ -78,6 +83,7 @@ export interface WorkshopDatabase {
     lastModified: string;
   };
   months: MonthData[];
+  privateMonths?: MonthData[];
 }
 
 export interface CopiedDayTemplate {
@@ -89,3 +95,25 @@ export interface CopiedDayTemplate {
     price: number;
   }>;
 }
+
+export interface JournalSnapshotSummary {
+  jagodnoMonthsCount: number;
+  jagodnoTotal: number;
+  jagodnoLessonsCount: number;
+  privateMonthsCount: number;
+  privateTotal: number;
+  privateLessonsCount: number;
+}
+
+export interface JournalSnapshotEntry {
+  id: string;
+  createdAt: string;
+  action: string;
+  workspace: WorkspaceType;
+  summary: JournalSnapshotSummary;
+}
+
+export interface JournalSnapshot extends JournalSnapshotEntry {
+  snapshot: WorkshopDatabase;
+}
+
