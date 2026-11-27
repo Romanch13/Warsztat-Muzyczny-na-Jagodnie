@@ -4,10 +4,11 @@ import {
   getFirestore,
   doc,
   getDoc,
-  getDocFromServer,
-  setDoc,
+  getDocFromServer, 
+  setDoc, 
+  deleteDoc,
   onSnapshot,
-  Unsubscribe
+  Unsubscribe 
 } from 'firebase/firestore';
 import firebaseConfig from '../../firebase-applet-config.json';
 import {
@@ -393,3 +394,88 @@ export async function getJournalSnapshotById(snapshotId: string): Promise<Journa
     handleFirestoreError(error, OperationType.GET, snapPath);
   }
 }
+
+async function deleteSnapshotsFromFirestore(idsToDelete: string[]): Promise<void> {
+  if (idsToDelete.length === 0) return;
+  const idSet = new Set(idsToDelete);
+
+  // Update history index first so deleted items disappear from the list immediately
+  try {
+    const metaRef = doc(db, 'journal_meta', 'history_index');
+    let existingEntries: JournalSnapshotEntry[] = [];
+    try {
+      const metaSnap = await getDocFromServer(metaRef);
+      if (metaSnap.exists()) {
+        const data = metaSnap.data() as { entries?: JournalSnapshotEntry[] };
+        if (Array.isArray(data.entries)) {
+          existingEntries = data.entries;
+        }
+      }
+    } catch {
+      const metaSnap = await getDoc(metaRef);
+      if (metaSnap.exists()) {
+        const data = metaSnap.data() as { entries?: JournalSnapshotEntry[] };
+        if (Array.isArray(data.entries)) {
+          existingEntries = data.entries;
+        }
+      }
+    }
+
+    const nextEntries = existingEntries.filter((e) => !idSet.has(e.id));
+    await setDoc(
+      metaRef,
+      sanitizeForFirestore({
+        entries: nextEntries,
+        updatedAt: new Date().toISOString()
+      })
+    );
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, HISTORY_META_DOC_PATH);
+  }
+
+  for (const snapshotId of idsToDelete) {
+    const snapPath = `journal_history/${snapshotId}`;
+    try {
+      await deleteDoc(doc(db, 'journal_history', snapshotId));
+    } catch (error) {
+      handleFirestoreError(error, OperationType.DELETE, snapPath);
+    }
+  }
+}
+
+/**
+ * Delete a single snapshot from local history and Cloud Firestore
+ */
+export async function deleteJournalSnapshot(snapshotId: string): Promise<void> {
+  const local = readLocalHistory().filter((s) => s.id !== snapshotId);
+  writeLocalHistory(local);
+
+  try {
+    await deleteSnapshotsFromFirestore([snapshotId]);
+  } catch (err) {
+    console.warn('Cloud snapshot delete failed:', err);
+  }
+}
+
+/**
+ * Delete older snapshots while keeping the newest `keepCount` entries
+ */
+export async function deleteOldJournalSnapshots(keepCount = 5): Promise<number> {
+  const allEntries = await getJournalHistoryEntries();
+  if (allEntries.length <= keepCount) return 0;
+
+  const toDeleteIds = allEntries.slice(keepCount).map((e) => e.id);
+  const keepSet = new Set(allEntries.slice(0, keepCount).map((e) => e.id));
+
+  const local = readLocalHistory().filter((s) => keepSet.has(s.id));
+  writeLocalHistory(local);
+
+  try {
+    await deleteSnapshotsFromFirestore(toDeleteIds);
+  } catch (err) {
+    console.warn('Cloud old snapshots cleanup failed:', err);
+  }
+
+  return toDeleteIds.length;
+}
+

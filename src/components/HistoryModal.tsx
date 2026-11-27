@@ -11,7 +11,8 @@ import {
   AlertTriangle,
   Building2,
   User,
-  CalendarClock
+  CalendarClock,
+  Trash2
 } from 'lucide-react';
 import { JournalSnapshotEntry } from '../types/journal';
 
@@ -24,6 +25,8 @@ interface HistoryModalProps {
   onCreateManualSnapshot: () => Promise<void>;
   onRestoreSnapshot: (snapshotId: string) => Promise<boolean>;
   onDownloadSnapshot: (snapshotId: string) => Promise<void>;
+  onDeleteSnapshot: (snapshotId: string) => Promise<void>;
+  onDeleteOldSnapshots: (keepCount: number) => Promise<void>;
 }
 
 function formatDateTimePl(iso: string): string {
@@ -67,12 +70,17 @@ export const HistoryModal: React.FC<HistoryModalProps> = ({
   loadHistoryEntries,
   onCreateManualSnapshot,
   onRestoreSnapshot,
-  onDownloadSnapshot
+  onDownloadSnapshot,
+  onDeleteSnapshot,
+  onDeleteOldSnapshots
 }) => {
   const [entries, setEntries] = useState<JournalSnapshotEntry[]>([]);
   const [isLoading, setIsLoading] = useState(false);
   const [isCreating, setIsCreating] = useState(false);
+  const [isCleaningOld, setIsCleaningOld] = useState(false);
   const [confirmRestoreId, setConfirmRestoreId] = useState<string | null>(null);
+  const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
+  const [confirmCleanOld, setConfirmCleanOld] = useState(false);
   const [busyId, setBusyId] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
@@ -93,6 +101,8 @@ export const HistoryModal: React.FC<HistoryModalProps> = ({
   useEffect(() => {
     if (isOpen) {
       setConfirmRestoreId(null);
+      setConfirmDeleteId(null);
+      setConfirmCleanOld(false);
       refresh();
     }
   }, [isOpen, refresh]);
@@ -130,6 +140,36 @@ export const HistoryModal: React.FC<HistoryModalProps> = ({
     }
   };
 
+  const handleConfirmDelete = async (id: string) => {
+    if (!isAuthenticated) {
+      onRequireLogin();
+      return;
+    }
+    setBusyId(id);
+    try {
+      await onDeleteSnapshot(id);
+      setConfirmDeleteId(null);
+      setEntries((prev) => prev.filter((e) => e.id !== id));
+    } finally {
+      setBusyId(null);
+    }
+  };
+
+  const handleConfirmCleanOld = async () => {
+    if (!isAuthenticated) {
+      onRequireLogin();
+      return;
+    }
+    setIsCleaningOld(true);
+    try {
+      await onDeleteOldSnapshots(5);
+      setConfirmCleanOld(false);
+      await refresh();
+    } finally {
+      setIsCleaningOld(false);
+    }
+  };
+
   const handleDownload = async (id: string) => {
     setBusyId(id);
     try {
@@ -140,6 +180,7 @@ export const HistoryModal: React.FC<HistoryModalProps> = ({
   };
 
   const confirmTarget = entries.find((e) => e.id === confirmRestoreId) || null;
+  const confirmDeleteTarget = entries.find((e) => e.id === confirmDeleteId) || null;
 
   return (
     <div
@@ -179,10 +220,10 @@ export const HistoryModal: React.FC<HistoryModalProps> = ({
           <div className="flex items-start gap-2.5 text-xs text-emerald-900 dark:text-emerald-200">
             <ShieldCheck className="w-4 h-4 text-emerald-600 dark:text-emerald-400 shrink-0 mt-0.5" />
             <p className="leading-relaxed">
-              System automatycznie zapisuje kopię przed edycją, usunięciem miesiąca, importem JSON oraz resetem danych. Możesz przywrócić dowolną zapisaną wersję jednym kliknięciem.
+              System automatycznie zapisuje kopię przed edycją, usunięciem miesiąca oraz importem JSON. Możesz przywrócić dowolną wersję lub usunąć stare kopie.
             </p>
           </div>
-          <div className="flex items-center gap-2 shrink-0">
+          <div className="flex items-center flex-wrap gap-2 shrink-0">
             <button
               type="button"
               onClick={refresh}
@@ -193,6 +234,26 @@ export const HistoryModal: React.FC<HistoryModalProps> = ({
               <RefreshCw className={`w-3.5 h-3.5 ${isLoading ? 'animate-spin' : ''}`} />
               <span>Odśwież</span>
             </button>
+            {entries.length > 5 && (
+              <button
+                type="button"
+                onClick={() => {
+                  if (!isAuthenticated) {
+                    onRequireLogin();
+                    return;
+                  }
+                  setConfirmRestoreId(null);
+                  setConfirmDeleteId(null);
+                  setConfirmCleanOld(true);
+                }}
+                disabled={isCleaningOld}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-medium bg-rose-50 dark:bg-rose-950/40 text-rose-700 dark:text-rose-300 border border-rose-200 dark:border-rose-800 hover:bg-rose-100 dark:hover:bg-rose-900/60 transition-colors cursor-pointer disabled:opacity-50"
+                title="Usuń starsze kopie i zostaw 5 najnowszych"
+              >
+                <Trash2 className="w-3.5 h-3.5" />
+                <span>Wyczyść stare</span>
+              </button>
+            )}
             <button
               type="button"
               onClick={handleManualBackup}
@@ -244,6 +305,86 @@ export const HistoryModal: React.FC<HistoryModalProps> = ({
                   <RotateCcw className="w-3.5 h-3.5" />
                 )}
                 <span>Tak, przywróć tę wersję</span>
+              </button>
+            </div>
+          </div>
+        )}
+
+        {/* Inline Single Delete Confirmation Banner */}
+        {confirmDeleteTarget && (
+          <div className="mb-4 p-4 rounded-2xl bg-rose-50 dark:bg-rose-950/40 border border-rose-300 dark:border-rose-700/70 space-y-3 shrink-0">
+            <div className="flex items-start gap-3">
+              <Trash2 className="w-5 h-5 text-rose-600 dark:text-rose-400 shrink-0 mt-0.5" />
+              <div className="space-y-1 text-xs">
+                <p className="font-bold text-rose-950 dark:text-rose-200">
+                  Usunąć kopię z dnia {formatDateTimePl(confirmDeleteTarget.createdAt)}?
+                </p>
+                <p className="text-rose-800 dark:text-rose-300/90 leading-relaxed">
+                  Kopia („{confirmDeleteTarget.action}”) zostanie trwale usunięta z historii zmian i chmury Firebase. Aktualny stan dziennika pozostanie bez zmian.
+                </p>
+              </div>
+            </div>
+            <div className="flex items-center justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setConfirmDeleteId(null)}
+                disabled={busyId === confirmDeleteTarget.id}
+                className="px-3 py-1.5 rounded-xl text-xs font-medium bg-white dark:bg-slate-800 border border-slate-300 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-700 cursor-pointer"
+              >
+                Anuluj
+              </button>
+              <button
+                type="button"
+                onClick={() => handleConfirmDelete(confirmDeleteTarget.id)}
+                disabled={busyId === confirmDeleteTarget.id}
+                className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-xl text-xs font-semibold bg-rose-600 hover:bg-rose-500 text-white shadow-sm cursor-pointer disabled:opacity-50"
+              >
+                {busyId === confirmDeleteTarget.id ? (
+                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                ) : (
+                  <Trash2 className="w-3.5 h-3.5" />
+                )}
+                <span>Usuń kopię</span>
+              </button>
+            </div>
+          </div>
+        )}
+
+        {/* Inline Bulk Cleanup Confirmation Banner */}
+        {confirmCleanOld && (
+          <div className="mb-4 p-4 rounded-2xl bg-rose-50 dark:bg-rose-950/40 border border-rose-300 dark:border-rose-700/70 space-y-3 shrink-0">
+            <div className="flex items-start gap-3">
+              <Trash2 className="w-5 h-5 text-rose-600 dark:text-rose-400 shrink-0 mt-0.5" />
+              <div className="space-y-1 text-xs">
+                <p className="font-bold text-rose-950 dark:text-rose-200">
+                  Usunąć {entries.length - 5} starszych kopii zapasowych?
+                </p>
+                <p className="text-rose-800 dark:text-rose-300/90 leading-relaxed">
+                  5 najnowszych punktów przywracania zostanie zachowanych, a starsze zostaną usunięte z historii.
+                </p>
+              </div>
+            </div>
+            <div className="flex items-center justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setConfirmCleanOld(false)}
+                disabled={isCleaningOld}
+                className="px-3 py-1.5 rounded-xl text-xs font-medium bg-white dark:bg-slate-800 border border-slate-300 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-700 cursor-pointer"
+              >
+                Anuluj
+              </button>
+              <button
+                type="button"
+                onClick={handleConfirmCleanOld}
+                disabled={isCleaningOld}
+                className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-xl text-xs font-semibold bg-rose-600 hover:bg-rose-500 text-white shadow-sm cursor-pointer disabled:opacity-50"
+              >
+                {isCleaningOld ? (
+                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                ) : (
+                  <Trash2 className="w-3.5 h-3.5" />
+                )}
+                <span>Wyczyść starsze</span>
               </button>
             </div>
           </div>
@@ -349,6 +490,8 @@ export const HistoryModal: React.FC<HistoryModalProps> = ({
                         if (!isAuthenticated) {
                           onRequireLogin();
                         } else {
+                          setConfirmDeleteId(null);
+                          setConfirmCleanOld(false);
                           setConfirmRestoreId(entry.id);
                         }
                       }}
@@ -365,6 +508,28 @@ export const HistoryModal: React.FC<HistoryModalProps> = ({
                         <RotateCcw className="w-3.5 h-3.5" />
                       )}
                       <span>Przywróć</span>
+                    </button>
+
+                    <button
+                      type="button"
+                      disabled={isBusy}
+                      onClick={() => {
+                        if (!isAuthenticated) {
+                          onRequireLogin();
+                        } else {
+                          setConfirmRestoreId(null);
+                          setConfirmCleanOld(false);
+                          setConfirmDeleteId(entry.id);
+                        }
+                      }}
+                      className="inline-flex items-center justify-center p-1.5 rounded-xl text-xs font-medium bg-white dark:bg-slate-800 hover:bg-rose-50 dark:hover:bg-rose-950/60 text-slate-400 hover:text-rose-600 dark:hover:text-rose-400 border border-slate-200 dark:border-slate-700 hover:border-rose-300 dark:hover:border-rose-800 transition-colors cursor-pointer disabled:opacity-50"
+                      title={
+                        isAuthenticated
+                          ? 'Usuń tę kopię z historii'
+                          : 'Zaloguj się, aby usunąć kopię'
+                      }
+                    >
+                      <Trash2 className="w-3.5 h-3.5" />
                     </button>
                   </div>
                 </div>

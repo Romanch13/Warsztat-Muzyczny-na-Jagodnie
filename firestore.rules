@@ -47,11 +47,12 @@ service cloud.firestore {
       allow delete: if false;
     }
 
-    // Immutable point-in-time backup snapshots
+    // Point-in-time backup snapshots (immutable contents, individual old copies may be deleted)
     match /journal_history/{snapshotId} {
       allow get: if isValidId(snapshotId);
       allow create: if isValidId(snapshotId) && isValidSnapshot(request.resource.data);
-      allow update, delete: if false;
+      allow update: if false;
+      allow delete: if isValidId(snapshotId);
     }
 
     // Lightweight metadata index of recent snapshots

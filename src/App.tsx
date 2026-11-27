@@ -29,7 +29,6 @@ import { AddMonthModal } from './components/AddMonthModal';
 import { StudentStatsModal } from './components/StudentStatsModal';
 import { HistoryModal } from './components/HistoryModal';
 import { 
-  RotateCcw, 
   Check, 
   Loader2, 
   AlertCircle,
@@ -50,7 +49,9 @@ import {
   testFirestoreConnection,
   saveJournalSnapshot,
   getJournalHistoryEntries,
-  getJournalSnapshotById
+  getJournalSnapshotById,
+  deleteJournalSnapshot,
+  deleteOldJournalSnapshots
 } from './services/firebase';
 
 // SHA-256 helper for client-side password validation in offline / GitHub Pages mode
@@ -200,7 +201,6 @@ export default function App() {
   const [isHistoryOpen, setIsHistoryOpen] = useState(false);
   const [monthToDelete, setMonthToDelete] = useState<{ id: string; name: string } | null>(null);
   const [isDeletingMonth, setIsDeletingMonth] = useState(false);
-  const [isResetConfirmOpen, setIsResetConfirmOpen] = useState(false);
   const [addLessonTarget, setAddLessonTarget] = useState<{
     weekId: string;
     dayKey: string;
@@ -1108,65 +1108,6 @@ export default function App() {
     setIsDeletingMonth(false);
   };
 
-  const handleResetDataClick = () => {
-    if (!token || !isAuthenticated) {
-      setIsLoginOpen(true);
-      return;
-    }
-    setIsResetConfirmOpen(true);
-  };
-
-  const confirmResetData = async () => {
-    if (!token || !isAuthenticated || !data) return;
-    setIsResetConfirmOpen(false);
-    setIsSaving(true);
-
-    // Always save safety snapshot before resetting either workspace
-    await saveJournalSnapshot(
-      data,
-      activeWorkspace === 'private'
-        ? 'Przed wyczyszczeniem pracy prywatnej'
-        : 'Przed przywróceniem arkusza źródłowego Jagodno',
-      activeWorkspace
-    ).catch(() => {});
-
-    if (activeWorkspace === 'private') {
-      const freshPrivate = createEmptyPrivateMonths(data.months);
-      const updatedDb: WorkshopDatabase = {
-        ...data,
-        privateMonths: freshPrivate
-      };
-      persistDatabase(updatedDb);
-      await syncFullDatabaseToBackend(updatedDb);
-      setActiveMonthIdPrivate(freshPrivate[0]?.id || '');
-      showToast('Wyczyszczono dane pracy prywatnej (kopia została zapisana w Historii).');
-    } else {
-      const freshData = JSON.parse(JSON.stringify(initialDatabaseJson)) as WorkshopDatabase;
-      // CRITICAL FIX: Preserve Private Workspace data and user password settings when resetting Jagodno!
-      const preservedDb: WorkshopDatabase = {
-        ...freshData,
-        settings: {
-          ...freshData.settings,
-          defaultPasswordHint: data.settings?.defaultPasswordHint || freshData.settings?.defaultPasswordHint,
-          lastModified: new Date().toISOString()
-        },
-        privateMonths:
-          data.privateMonths && data.privateMonths.length > 0
-            ? data.privateMonths
-            : createEmptyPrivateMonths(freshData.months)
-      };
-      const merged = ensureWorkspaces(preservedDb);
-      persistDatabase(merged);
-      await syncFullDatabaseToBackend(merged);
-      if (merged.months?.length > 0) {
-        setActiveMonthIdJagodno(merged.months[0].id);
-      }
-      showToast('Przywrócono domyślne dane Jagodna (dane prywatne zachowane, kopia w Historii).');
-    }
-    setLastSaved(new Date().toLocaleTimeString('pl-PL'));
-    setIsSaving(false);
-  };
-
   const handleExportJson = () => {
     try {
       const dataStr = 'data:text/json;charset=utf-8,' + encodeURIComponent(JSON.stringify(data, null, 2));
@@ -1303,6 +1244,26 @@ export default function App() {
     }
   };
 
+  const handleDeleteSnapshot = async (snapshotId: string): Promise<void> => {
+    if (!isAuthenticated) {
+      setIsLoginOpen(true);
+      return;
+    }
+    await deleteJournalSnapshot(snapshotId);
+    showToast('Usunięto wybraną kopię z historii.');
+  };
+
+  const handleDeleteOldSnapshots = async (keepCount: number): Promise<void> => {
+    if (!isAuthenticated) {
+      setIsLoginOpen(true);
+      return;
+    }
+    const removed = await deleteOldJournalSnapshots(keepCount);
+    if (removed > 0) {
+      showToast(`Usunięto ${removed} starszych kopii z historii.`);
+    }
+  };
+
   if (isLoading) {
     return (
       <div className="min-h-screen bg-slate-900 flex flex-col items-center justify-center text-slate-300 gap-4">
@@ -1393,15 +1354,6 @@ export default function App() {
                 </span>
               )}
             </div>
-
-            <button
-              onClick={handleResetDataClick}
-              className="text-[11px] text-slate-400 hover:text-rose-400 underline flex items-center gap-1 cursor-pointer"
-              title={activeWorkspace === 'private' ? 'Wyczyść dane pracy prywatnej' : 'Przywróć dane z arkusza Excel'}
-            >
-              <RotateCcw className="w-3 h-3" />
-              {activeWorkspace === 'private' ? 'Wyczyść dane prywatne' : 'Przywróć arkusz źródłowy'}
-            </button>
           </div>
         )}
 
@@ -1616,6 +1568,8 @@ export default function App() {
         onCreateManualSnapshot={handleCreateManualSnapshot}
         onRestoreSnapshot={handleRestoreSnapshot}
         onDownloadSnapshot={handleDownloadSnapshot}
+        onDeleteSnapshot={handleDeleteSnapshot}
+        onDeleteOldSnapshots={handleDeleteOldSnapshots}
       />
 
       {addLessonTarget && (
@@ -1687,49 +1641,6 @@ export default function App() {
                     <span>Usuń bezpowrotnie</span>
                   </>
                 )}
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
-
-      {/* Reset Confirmation Modal */}
-      {isResetConfirmOpen && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/60 backdrop-blur-md animate-in fade-in duration-150">
-          <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-3xl p-6 max-w-md w-full shadow-2xl space-y-4 backdrop-blur-2xl">
-            <div className="flex items-start gap-4">
-              <div className="w-12 h-12 rounded-2xl bg-amber-500/10 text-amber-600 flex items-center justify-center shrink-0">
-                <RotateCcw className="w-6 h-6" />
-              </div>
-              <div className="space-y-1">
-                <h3 className="text-base font-bold text-slate-900 dark:text-white">
-                  {activeWorkspace === 'private'
-                    ? 'Wyczyścić dane pracy prywatnej?'
-                    : 'Przywrócić arkusz źródłowy Jagodna?'}
-                </h3>
-                <p className="text-xs text-slate-500 dark:text-slate-400 leading-relaxed">
-                  {activeWorkspace === 'private'
-                    ? 'Wszystkie lekcje z zakładki Praca Prywatna zostaną wyczyszczone (dane Jagodna pozostaną nietknięte). Przed wyczyszczeniem automatycznie zapiszemy kopię zapasową w Historii.'
-                    : 'Ta operacja przywróci pierwotną wersję danych z pliku Excel tylko dla modułu Jagodno (lekcje prywatne pozostaną zachowane). Bieżący stan zostanie najpierw zapisany w Historii zmian.'}
-                </p>
-              </div>
-            </div>
-
-            <div className="pt-2 flex items-center justify-end gap-2.5">
-              <button
-                type="button"
-                onClick={() => setIsResetConfirmOpen(false)}
-                className="px-4 py-2 rounded-xl text-xs font-semibold bg-slate-100 hover:bg-slate-200 text-slate-700 dark:bg-slate-800 dark:hover:bg-slate-700 dark:text-slate-300 transition-colors cursor-pointer"
-              >
-                Anuluj
-              </button>
-              <button
-                type="button"
-                onClick={confirmResetData}
-                className="px-4 py-2 rounded-xl text-xs font-semibold bg-amber-600 hover:bg-amber-500 text-white shadow-md shadow-amber-600/30 flex items-center gap-1.5 transition-all cursor-pointer active:scale-95"
-              >
-                <RotateCcw className="w-3.5 h-3.5" />
-                <span>Przywróć dane</span>
               </button>
             </div>
           </div>
